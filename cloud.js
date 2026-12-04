@@ -106,7 +106,139 @@
     }
     sessionStorage.removeItem(RELOAD_FLAG);
     if (needPush) await push(); else { lastSaved = lastSaved || new Date(); setStatus('saved'); }
+    syncLibrary();
   }
+
+  // ---- Номын сан (CGT_LIB, IndexedDB) ↔ Supabase Storage ----
+  // Ном бүр: bucket/<user_id>/<doc.id>.json. Сүүлд ижилсгэсэн төлөвийг CGT_LIB_SYNC-д хадгална.
+  var BUCKET = CFG.bucket || 'cgt-library';
+  var LIB_META = 'CGT_LIB_SYNC';
+  var libBusy = false, libAgain = false, libApplying = false, libTimer = null, libCount = null, libLastRun = 0;
+
+  function libKey() { return LIB_META + ':' + (user ? user.id : 'anon'); }
+  function libMeta() { try { return JSON.parse(LS.getItem(libKey())) || { known: {} }; } catch (e) { return { known: {} }; } }
+  function libMetaSave(m) { try { rawSet.call(LS, libKey(), JSON.stringify(m)); } catch (e) {} }
+  function docSig(d) { return [d.name, d.cat, d.chars, (d.chunks || []).length, d.added].join('|'); }
+  function scheduleLib(ms) { if (!user) return; clearTimeout(libTimer); libTimer = setTimeout(syncLibrary, ms == null ? 1500 : ms); }
+
+  async function listCloud() {
+    var all = [], offset = 0;
+    for (;;) {
+      var r = await sb.storage.from(BUCKET).list(user.id, { limit: 1000, offset: offset });
+      if (r.error) throw r.error;
+      all = all.concat(r.data || []);
+      if (!r.data || r.data.length < 1000) break;
+      offset += 1000;
+    }
+    var map = {};
+    all.forEach(function (o) {
+      if (!/\.json$/.test(o.name)) return;
+      map[o.name.replace(/\.json$/, '')] = o.updated_at || o.created_at || '';
+    });
+    return map;
+  }
+
+  async function syncLibrary() {
+    var LIB = window.CGT_LIB;
+    if (!user || !sb || !LIB) return;
+    if (!navigator.onLine) return;
+    if (libBusy) { libAgain = true; return; }
+    libBusy = true; libLastRun = Date.now();
+    try {
+      await LIB.ready;
+      var local = {};
+      (await LIB.reload()).forEach(function (d) { local[d.id] = d; });
+      var cloud = await listCloud();
+      var m = libMeta(); var known = m.known || {};
+      var toDownload = [], toDeleteLocal = [], ops = 0;
+
+      // Энэ төхөөрөмж дээрх номууд
+      for (var id in local) {
+        var d = local[id], k = known[id];
+        if (!(id in cloud)) {
+          if (k && k.cloud) { toDeleteLocal.push(id); continue; }      // өөр төхөөрөмж дээр устгасан
+          await uploadDoc(d, known); ops++;                           // шинэ ном
+        } else if (k && docSig(d) !== k.sig && cloud[id] === k.cloud) {
+          await uploadDoc(d, known); ops++;                           // энд нэрийг нь өөрчилсөн
+        } else if (!k || cloud[id] !== k.cloud) {
+          toDownload.push(id);                                        // үүлэнд шинэчлэгдсэн
+        }
+      }
+      // Зөвхөн үүлэнд байгаа номууд
+      for (var cid in cloud) {
+        if (cid in local) continue;
+        if (known[cid]) {                                             // энд устгасан → үүлнээс устгана
+          var del = await sb.storage.from(BUCKET).remove([user.id + '/' + cid + '.json']);
+          if (del.error) throw del.error;
+          delete known[cid]; ops++;
+        } else toDownload.push(cid);                                  // өөр төхөөрөмжөөс ирсэн
+      }
+
+      if (toDownload.length) {
+        var docs = [];
+        for (var i = 0; i < toDownload.length; i++) {
+          var did = toDownload[i];
+          var r = await sb.storage.from(BUCKET).download(user.id + '/' + did + '.json');
+          if (r.error) throw r.error;
+          var doc = JSON.parse(await r.data.text());
+          docs.push(doc);
+          known[did] = { sig: docSig(doc), cloud: cloud[did] };
+        }
+        libApplying = true;
+        try { await LIB.importJSON(JSON.stringify({ app: 'CGT_LIBRARY', v: 1, docs: docs })); }
+        finally { libApplying = false; }
+        ops += docs.length;
+      }
+      if (toDeleteLocal.length) {
+        libApplying = true;
+        try { for (var j = 0; j < toDeleteLocal.length; j++) { await LIB.remove(toDeleteLocal[j]); delete known[toDeleteLocal[j]]; } }
+        finally { libApplying = false; }
+        ops += toDeleteLocal.length;
+      }
+      // Дахин жагсааж, үүлний огноог тэмдэглэнэ
+      if (ops) {
+        var after = await listCloud();
+        for (var aid in known) { if (aid in after) known[aid].cloud = after[aid]; else delete known[aid]; }
+        cloud = after;
+      }
+      m.known = known; libMetaSave(m);
+      libCount = Object.keys(cloud).length;
+      if (ops) { lastSaved = new Date(); try { document.dispatchEvent(new CustomEvent('cgt-library-synced', { detail: { changes: ops } })); } catch (e) {} }
+      if (status !== 'error') setStatus('saved');
+    } catch (e) {
+      console.error('[cloud] library', e);
+      setStatus('error', 'Номын сан: ' + (e.message || e));
+    } finally {
+      libBusy = false;
+      if (libAgain) { libAgain = false; scheduleLib(500); }
+    }
+  }
+
+  async function uploadDoc(d, known) {
+    var path = user.id + '/' + d.id + '.json';
+    var body = new Blob([JSON.stringify(d)], { type: 'application/json' });
+    var r = await sb.storage.from(BUCKET).upload(path, body, { upsert: true, contentType: 'application/json', cacheControl: '0' });
+    if (r.error) throw r.error;
+    known[d.id] = { sig: docSig(d), cloud: (known[d.id] && known[d.id].cloud) || 'pending' };
+  }
+
+  // CGT_LIB-ийн өөрчлөх үйлдлүүдийг барих
+  (function hookLib(tries) {
+    var LIB = window.CGT_LIB;
+    if (!LIB) { if (tries < 40) setTimeout(function () { hookLib(tries + 1); }, 250); return; }
+    ['addFile', 'remove', 'rename', 'importJSON'].forEach(function (name) {
+      var orig = LIB[name];
+      if (typeof orig !== 'function' || orig.__cgtHooked) return;
+      var wrapped = async function () {
+        var out = await orig.apply(this, arguments);
+        if (!libApplying) { setStatus('pending'); scheduleLib(); }
+        return out;
+      };
+      wrapped.__cgtHooked = true;
+      LIB[name] = wrapped;
+    });
+  })(0);
+  window.addEventListener('focus', function () { if (user && Date.now() - libLastRun > 60000) scheduleLib(0); });
 
   // ---- UI ----
   var css = '' +
@@ -165,13 +297,14 @@
     }
     menu.innerHTML = '<h4>☁ ' + esc(user.email || '') + '</h4>' +
       '<p>' + (status === 'error' ? 'Алдаа: ' + esc(errMsg) : (lastSaved ? 'Сүүлд хадгалсан: ' + hhmm(lastSaved) : 'Өөрчлөлт бүр автоматаар хадгалагдана.')) + '</p>' +
+      (libCount != null ? '<p>📚 Номын сан: үүлэнд ' + libCount + ' ном</p>' : '') +
       '<button class="b" id="cgtPush">Одоо хадгалах</button>' +
       '<button class="b g" id="cgtPull">Үүлнээс дахин татах</button>' +
       '<button class="b g" id="cgtOut">Гарах</button>';
     menu.querySelector('#cgtPush').onclick = function () {
       var m = readMeta(); var now = new Date().toISOString();
       SYNC_KEYS.forEach(function (k) { if (LS.getItem(k) != null) m.local[k] = now; });
-      writeMeta(m); push();
+      writeMeta(m); push(); scheduleLib(0);
     };
     menu.querySelector('#cgtPull').onclick = function () {
       if (confirm('Энэ төхөөрөмж дээрх өгөгдлийг үүлэн дэх хувилбараар солих уу?')) { sessionStorage.removeItem(RELOAD_FLAG); pull({ force: true }); }
@@ -180,7 +313,7 @@
   }
   function esc(s) { return String(s).replace(/[&<>"]/g, function (c) { return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]; }); }
 
-  window.addEventListener('online', function () { if (user) push(); });
+  window.addEventListener('online', function () { if (user) { push(); scheduleLib(0); } });
   window.addEventListener('beforeunload', function () { if (user && timer) { clearTimeout(timer); push(); } });
 
   // ---- Supabase ачаалах ----
@@ -194,7 +327,7 @@
   }
   loadLib(async function () {
     sb = window.supabase.createClient(CFG.url, CFG.key, { auth: { persistSession: true, detectSessionInUrl: true, flowType: 'implicit' } });
-    window.CGTCloud = { client: sb, push: push, pull: pull, keys: SYNC_KEYS };
+    window.CGTCloud = { client: sb, push: push, pull: pull, syncLibrary: syncLibrary, keys: SYNC_KEYS };
     var first = true;
     sb.auth.onAuthStateChange(function (ev, session) {
       var u = session ? session.user : null;
